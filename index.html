@@ -184,9 +184,29 @@ const G={
   phase:'start',level:1,score:0,caseIdx:0,detections:0,
   map:null,spawn:{x:0,y:0},exit:{x:0,y:0,active:false},
   evidence:[],player:{tx:0,ty:0,px:0,py:0,mx:0,my:0,mt:0,moving:false,inputDir:null},
-  lights:[],guards:[],totalCollected:0,stealth:true,
+  lights:[],guards:[],totalCollected:0,cluesCollected:0,stealth:true,
   levelTimer:90,detected:false,levelDone:false,graceActive:false,
   highscore:0,timerAccum:0
+};
+
+// ─── CASE FILES ───────────────────────────────────────
+const CASE_FILES = {
+  1: [
+    "Cenicero con carmín: 'Alguien estuvo esperando aquí hace poco...'",
+    "Nota manuscrita: 'El soplón se oculta en los muelles a medianoche.'"
+  ],
+  2: [
+    "Libreta de contabilidad: 'Cifras duplicadas. Esto huele a extorsión de la mafia.'",
+    "Fotografía quemada: 'Un rostro conocido, rasgado con saña.'"
+  ],
+  3: [
+    "Casquillo de bala de 9mm: 'Aún conserva el olor a pólvora fría.'",
+    "Llave ensangrentada: 'Tiene el emblema del despacho del alcalde.'"
+  ],
+  4: [
+    "Contrato manchado de café: 'Las firmas confirman la traición del socio.'",
+    "Grabadora de cinta: 'Una voz familiar susurra amenazas en la oscuridad.'"
+  ]
 };
 
 // ─── MAP GENERATOR ─────────────────────────────────────
@@ -252,7 +272,11 @@ const MapGen={
           const wx=x+dx,wy=y+dy;
           if(wx<0||wx>=COLS||wy<0||wy>=ROWS)continue;
           if(map[wy][wx]!=='wall')continue;
-          const baseAngle=Math.atan2(-dy,-dx);
+          let baseAngle;
+          if(dy===-1)baseAngle=Math.PI/2;       // wall above → face down
+          else if(dy===1)baseAngle=-Math.PI/2;  // wall below → face up
+          else if(dx===-1)baseAngle=0;           // wall left → face right
+          else baseAngle=Math.PI;                // wall right → face left
           camCandidates.push({x,y,baseAngle});
           break;
         }
@@ -266,14 +290,14 @@ const MapGen={
         x:wc.x,y:wc.y,
         angle:wc.baseAngle,
         baseAngle:wc.baseAngle,
-        sweep:0.3+Math.random()*0.2,
+        sweep:0.15+Math.random()*0.15,
         speed:CONE_SPEED_BASE+level*0.08,
         offset:Math.random()*Math.PI*2
       });
     }
 
-    // ── EVIDENCE: spread across map, min distance 5 from each other and 4 from cameras ──
-    const evCount=3;
+    // ── EVIDENCE: spawn exactly as many clues as written texts for this level ──
+    const evCount=CASE_FILES[level]?CASE_FILES[level].length:2;
     const ev=[];
     const floorTiles=[];
     for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
@@ -412,7 +436,42 @@ const Player={
     for(const e of G.evidence){
       if(!e.collected&&e.x===x&&e.y===y){
         e.collected=true;G.totalCollected++;
-        Audio.playCollect();UI.updateHUD();UI.flashTile(x,y);
+        Audio.playCollect();
+        
+        const currentLevelClues = CASE_FILES[G.level] || [
+          `Documento clasificado: 'Los hilos del caso apuntan aún más arriba (Archivo ${G.level}).'`,
+          "Huella dactilar fresca: 'El sospechoso principal sigue un paso por delante.'"
+        ];
+
+        const clueIndex = G.cluesCollected % currentLevelClues.length;
+        const clueText = currentLevelClues[clueIndex];
+
+        G.cluesCollected++;
+
+        // Render the floating notification text overlay on screen
+        const alertDiv = document.createElement('div');
+        alertDiv.style.position = 'absolute';
+        alertDiv.style.bottom = '80px';
+        alertDiv.style.background = 'rgba(10, 10, 20, 0.95)';
+        alertDiv.style.border = '1px solid #9a2a2a';
+        alertDiv.style.color = '#e0c0a0';
+        alertDiv.style.padding = '10px 20px';
+        alertDiv.style.fontFamily = 'monospace';
+        alertDiv.style.fontSize = '13px';
+        alertDiv.style.borderRadius = '3px';
+        alertDiv.style.boxShadow = '0 0 15px rgba(154, 42, 42, 0.4)';
+        alertDiv.style.zIndex = '100';
+        alertDiv.style.transition = 'all 1.5s ease';
+        alertDiv.innerText = `🔍 CASO ABIERTO (Nivel ${G.level}): ${clueText}`;
+
+        document.getElementById('canvas-container').appendChild(alertDiv);
+        setTimeout(() => {
+          alertDiv.style.opacity = '0';
+          alertDiv.style.transform = 'translateY(-20px)';
+          setTimeout(() => alertDiv.remove(), 1500);
+        }, 3200);
+
+        UI.updateHUD();UI.flashTile(x,y);
         if(G.totalCollected>=G.evidence.length)G.exit.active=true;
         return;
       }
@@ -454,52 +513,114 @@ const Player={
   }
 };
 
-// ─── LINE OF SIGHT ─────────────────────────────────────
-function hasLOS(x1,y1,x2,y2){
-  const steps=24;
-  for(let i=2;i<steps;i++){
-    const t=i/steps;
-    const tx=Math.floor((x1+(x2-x1)*t)/TILE);
-    const ty=Math.floor((y1+(y2-y1)*t)/TILE);
-    if(tx<0||tx>=COLS||ty<0||ty>=ROWS)return false;
-    if(G.map[ty][tx]==='wall')return false;
+// ─── RAY CASTING ──────────────────────────────────────
+function castRay(ox,oy,angle,maxDist){
+  const dx=Math.cos(angle),dy=Math.sin(angle);
+  const stepSize=2,maxSteps=Math.ceil(maxDist/stepSize);
+  for(let i=1;i<=maxSteps;i++){
+    const dist=i*stepSize;if(dist>maxDist)break;
+    const px=ox+dx*dist,py=oy+dy*dist;
+    const tx=Math.floor(px/TILE),ty=Math.floor(py/TILE);
+    if(tx<0||tx>=COLS||ty<0||ty>=ROWS)break;
+    if(G.map[ty][tx]!=='wall')continue;
+    let lo=(i-1)*stepSize,hi=dist;
+    for(let j=0;j<8;j++){
+      const mid=(lo+hi)/2;
+      const mx=ox+dx*mid,my=oy+dy*mid;
+      const mtx=Math.floor(mx/TILE),mty=Math.floor(my/TILE);
+      if(mtx<0||mtx>=COLS||mty<0||mty>=ROWS||G.map[mty][mtx]==='wall'){hi=mid;}else{lo=mid;}
+    }
+    return{x:ox+dx*lo,y:oy+dy*lo};
   }
-  return true;
+  return{x:ox+dx*maxDist,y:oy+dy*maxDist};
+}
+
+function getVisionPolygon(ox,oy,facingAngle,fovHalf,maxDist){
+  const numRays=36,start=facingAngle-fovHalf,end=facingAngle+fovHalf;
+  const pts=[{x:ox,y:oy}];
+  for(let i=0;i<=numRays;i++){
+    const t=i/numRays,angle=start+(end-start)*t;
+    pts.push(castRay(ox,oy,angle,maxDist));
+  }
+  return pts;
+}
+
+function hasLOS(x1,y1,x2,y2){
+  const dx=x2-x1,dy=y2-y1,dist=Math.sqrt(dx*dx+dy*dy);
+  if(dist<0.1)return true;
+  const angle=Math.atan2(dy,dx),hit=castRay(x1,y1,angle,dist);
+  const hitDist=Math.sqrt((hit.x-x1)**2+(hit.y-y1)**2);
+  return hitDist>=dist-1;
+}
+
+function pointInPolygon(px,py,poly){
+  let inside=false;
+  for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+    const xi=poly[i].x,yi=poly[i].y,xj=poly[j].x,yj=poly[j].y;
+    if((yi>py)!==(yj>py)&&px<(xj-xi)*(py-yi)/(yj-yi)+xi)inside=!inside;
+  }
+  return inside;
 }
 
 // ─── LIGHT SYSTEM ──────────────────────────────────────
-const Lights={
-  update(dt){
-    if(G.detected||G.levelDone||G.phase!=='playing')return;
-    for(const l of G.lights){
-      l.offset+=dt*l.speed;
-      l.angle=l.baseAngle+Math.sin(l.offset)*l.sweep;
+const Lights = {
+  update(dt) {
+    if (G.detected || G.levelDone || G.phase !== 'playing') return;
+    for (const l of G.lights) {
+      l.offset += dt * l.speed;
+      l.angle = l.baseAngle + Math.sin(l.offset) * l.sweep;
+      const cx = l.x * TILE + TILE / 2;
+      const cy = l.y * TILE + TILE / 2;
+      l.visionPoly = getVisionPolygon(cx, cy, l.angle, 0.38, 3.5 * TILE);
     }
   },
-  check(){
-    if(G.detected||G.levelDone||G.graceActive)return;
-    const px=G.player.tx;
-    const py=G.player.ty;
-    for(const l of G.lights){
-      const dx=px-l.x;
-      const dy=py-l.y;
-      const dist=Math.sqrt(dx*dx+dy*dy);
-      if(dist<0.5||dist>5.5)continue;
-      const angleToPlayer=Math.atan2(dy,dx);
-      let diff=angleToPlayer-l.angle;
-      while(diff>Math.PI)diff-=Math.PI*2;
-      while(diff<-Math.PI)diff+=Math.PI*2;
-      if(Math.abs(diff)>0.38)continue;
-      let blocked=false;
-      const steps=Math.ceil(dist*2);
-      for(let s=1;s<steps;s++){
-        const t=s/steps;
-        const ix=Math.round(l.x+dx*t);
-        const iy=Math.round(l.y+dy*t);
-        if(ix<0||ix>=COLS||iy<0||iy>=ROWS){blocked=true;break;}
-        if(G.map[iy][ix]==='wall'){blocked=true;break;}
+  check() {
+    if (G.detected || G.levelDone || G.graceActive) return;
+    const px = G.player.px;
+    const py = G.player.py;
+    const r = 13;
+    
+    const pts = [
+      [px, py],
+      [px - r, py], [px + r, py], [px, py - r], [px, py + r],
+      [px - r * 0.7, py - r * 0.7], [px + r * 0.7, py - r * 0.7],
+      [px - r * 0.7, py + r * 0.7], [px + r * 0.7, py + r * 0.7]
+    ];
+    
+    for (const l of G.lights) {
+      const cx = l.x * TILE + TILE / 2;
+      const cy = l.y * TILE + TILE / 2;
+      
+      const dxPx = px - cx;
+      const dyPx = py - cy;
+      const distToCam = Math.sqrt(dxPx * dxPx + dyPx * dyPx);
+      
+      // Calculate strict relative angle to the camera's CURRENT facing direction
+      const angleToPlayer = Math.atan2(dyPx, dxPx);
+      let diff = angleToPlayer - l.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      
+      // Strict cone check: player must be within the camera's forward view arc
+      const isInFront = Math.abs(diff) <= 0.45;
+
+      // Close range proximity override
+      if (distToCam < (r + 12)) {
+        if (isInFront) {
+          Player.detect();
+          return;
+        }
+        continue; // Perfectly safe if the player is behind or on the sides of the mount
       }
-      if(!blocked){Player.detect();return;}
+      
+      // Standard Raycast Polygon check
+      if (!l.visionPoly || !isInFront) continue;
+      for (const [x, y] of pts) {
+        if (pointInPolygon(x, y, l.visionPoly)) {
+          Player.detect();
+          return;
+        }
+      }
     }
   }
 };
@@ -622,14 +743,17 @@ const R={
       c.strokeStyle='#2a2a3a';c.lineWidth=1;
       c.strokeRect(x*TILE+0.5,y*TILE+0.5,TILE-1,TILE-1);
     }
-    // Camera cones — floor tile origin
+    // Camera cones — raycast, blocked by walls
     for(const l of G.lights){
       const cx=l.x*TILE+TILE/2,cy=l.y*TILE+TILE/2;
-      c.save();c.translate(cx,cy);c.rotate(l.angle);
-      c.beginPath();c.moveTo(0,0);c.arc(0,0,5*TILE,-0.38,0.38);c.closePath();
-      c.fillStyle='rgba(255,220,100,0.12)';c.fill();
-      c.strokeStyle='rgba(255,220,100,0.35)';c.lineWidth=1.5;c.stroke();
-      c.restore();
+      const poly=l.visionPoly;
+      if(poly){
+        c.beginPath();c.moveTo(poly[0].x,poly[0].y);
+        for(let i=1;i<poly.length;i++)c.lineTo(poly[i].x,poly[i].y);
+        c.closePath();
+        c.fillStyle='rgba(255,220,100,0.12)';c.fill();
+        c.strokeStyle='rgba(255,220,100,0.35)';c.lineWidth=1.5;c.stroke();
+      }
       // Camera dot at tile center
       c.beginPath();c.arc(cx,cy,5,0,Math.PI*2);
       c.fillStyle='rgba(255,200,50,0.9)';c.fill();
@@ -663,12 +787,13 @@ const R={
     c.strokeRect(ep.x*TILE+3,ep.y*TILE+3,TILE-6,TILE-6);c.setLineDash([]);
     // Guards
     for(const g of G.guards){
-      // Vision cone
-      c.save();c.translate(g.x,g.y);c.rotate(g.facingAngle);
-      c.beginPath();c.moveTo(0,0);c.arc(0,0,4*TILE,-Math.PI/6,Math.PI/6);c.closePath();
+      // Vision cone — raycast, blocked by walls
+      const poly=getVisionPolygon(g.x,g.y,g.facingAngle,Math.PI/6,4*TILE);
+      c.beginPath();c.moveTo(poly[0].x,poly[0].y);
+      for(let i=1;i<poly.length;i++)c.lineTo(poly[i].x,poly[i].y);
+      c.closePath();
       c.fillStyle='rgba(255,80,80,0.13)';c.fill();
       c.strokeStyle='rgba(255,80,80,0.35)';c.lineWidth=1;c.stroke();
-      c.restore();
       // Body
       c.save();
       c.shadowColor='rgba(160,48,48,0.4)';c.shadowBlur=12;
@@ -748,43 +873,132 @@ const Audio={
   stopMusic(){
     this.playing=false;
     this.timers.forEach(t=>clearTimeout(t));this.timers=[];
+    if(this._brushNode){try{this._brushNode.stop();}catch(e){}this._brushNode=null;}
   },
   _bassLoop(){
     if(!this.playing)return;
-    const notes=[65,82,98,117];let i=0;
+    const pattern=[[65,73,87,98],[98,92,87,82],[73,82,87,92],[92,87,82,65]];
+    let bar=0,beat=0;
+    const bpm=76,beatMs=60000/bpm;
     const play=()=>{
       if(!this.playing)return;
-      this._osc(notes[i],'triangle',0.055,this.ctx.currentTime,1.3);
-      i=(i+1)%notes.length;
-      this.timers.push(setTimeout(play,1500));
-    };play();
+      const t=this.ctx.currentTime;
+      this._oscBass(pattern[bar][beat],t,beatMs/1000*0.95);
+      beat++;if(beat>=4){beat=0;bar=(bar+1)%pattern.length;}
+      this.timers.push(setTimeout(play,beatMs));
+    };
+    const now=this.ctx.currentTime,bf=beatMs/1000;
+    this.timers.push(setTimeout(()=>play(),(Math.ceil(now/bf)*bf-now)*1000));
+  },
+  _oscBass(freq,start,dur){
+    try{
+      this._resume();
+      const o=this.ctx.createOscillator(),g=this.ctx.createGain();
+      o.type='triangle';
+      o.frequency.setValueAtTime(freq,start);
+      g.gain.setValueAtTime(0,start);
+      g.gain.linearRampToValueAtTime(0.06,start+0.008);
+      g.gain.exponentialRampToValueAtTime(0.001,start+dur*0.5);
+      o.connect(g);g.connect(this.master);
+      o.start(start);o.stop(start+dur+0.05);
+      const o2=this.ctx.createOscillator(),g2=this.ctx.createGain();
+      o2.type='sine';
+      o2.frequency.setValueAtTime(freq*0.5,start);
+      g2.gain.setValueAtTime(0,start);
+      g2.gain.linearRampToValueAtTime(0.035,start+0.015);
+      g2.gain.exponentialRampToValueAtTime(0.001,start+dur*0.4);
+      o2.connect(g2);g2.connect(this.master);
+      o2.start(start);o2.stop(start+dur+0.05);
+    }catch(e){}
   },
   _hihat(){
     if(!this.playing)return;
-    const play=()=>{
-      if(!this.playing)return;
+    const bpm=76,beatMs=60000/bpm;
+    const startSwish=()=>{
       try{
         this._resume();
-        const buf=this.ctx.createBuffer(1,this.ctx.sampleRate*0.04,this.ctx.sampleRate);
+        const sr=this.ctx.sampleRate;
+        const buf=this.ctx.createBuffer(1,Math.ceil(sr*0.8),sr);
         const d=buf.getChannelData(0);
-        for(let s=0;s<d.length;s++)d[s]=(Math.random()*2-1)*Math.exp(-s/d.length*5);
-        const src=this.ctx.createBufferSource(),f=this.ctx.createBiquadFilter(),g=this.ctx.createGain();
-        src.buffer=buf;f.type='highpass';f.frequency.value=8000;g.gain.value=0.012;
-        src.connect(f);f.connect(g);g.connect(this.master);src.start();
+        for(let s=0;s<d.length;s++)d[s]=(Math.random()*2-1)*0.12;
+        const src=this.ctx.createBufferSource();
+        src.loop=true;src.buffer=buf;
+        const lp=this.ctx.createBiquadFilter();
+        lp.type='lowpass';lp.frequency.value=700;
+        const hp=this.ctx.createBiquadFilter();
+        hp.type='highpass';hp.frequency.value=150;
+        const g=this.ctx.createGain();
+        g.gain.value=0.007;
+        src.connect(lp);lp.connect(hp);hp.connect(g);g.connect(this.master);
+        src.start();this._brushNode=src;
       }catch(e){}
-      this.timers.push(setTimeout(play,375));
-    };this.timers.push(setTimeout(play,600));
+    };
+    startSwish();
+    let beat=0;
+    const tick=()=>{
+      if(!this.playing)return;
+      if(beat===1||beat===3){
+        try{
+          this._resume();
+          const sr=this.ctx.sampleRate;
+          const buf=this.ctx.createBuffer(1,Math.ceil(sr*0.025),sr);
+          const d=buf.getChannelData(0);
+          for(let s=0;s<d.length;s++)d[s]=(Math.random()*2-1)*Math.exp(-s/d.length*10);
+          const src=this.ctx.createBufferSource();src.buffer=buf;
+          const hp=this.ctx.createBiquadFilter();
+          hp.type='highpass';hp.frequency.value=2000;
+          const g=this.ctx.createGain();
+          g.gain.value=0.014;
+          src.connect(hp);hp.connect(g);g.connect(this.master);
+          src.start();
+        }catch(e){}
+      }
+      beat=(beat+1)%4;
+      this.timers.push(setTimeout(tick,beatMs));
+    };
+    const now=this.ctx.currentTime,bf=beatMs/1000;
+    this.timers.push(setTimeout(()=>tick(),(Math.ceil(now/bf)*bf-now)*1000));
   },
   _piano(){
     if(!this.playing)return;
-    const chords=[[131,156,185,233],[175,208,262,330]];let i=0;
+    const chords=[
+      [147,175,220,262,330],  // Dm9: D3 F3 A3 C4 E4
+      [110,131,165,196],      // Am7: A2 C3 E3 G3
+      [98,123,147,175,208],   // G7b9: G2 B2 D3 F3 Ab3
+      [147,175,220,262,330]   // Dm9
+    ];
+    let bar=0;
+    const bpm=76,barMs=60000/bpm*4;
     const play=()=>{
       if(!this.playing)return;
-      const t=this.ctx.currentTime+0.05;
-      chords[i].forEach(f=>this._osc(f,'sine',0.022,t,2.2));
-      i=(i+1)%chords.length;
-      this.timers.push(setTimeout(play,3000));
-    };this.timers.push(setTimeout(play,300));
+      const t=this.ctx.currentTime+0.04;
+      const notes=chords[bar];
+      for(let i=0;i<notes.length;i++){
+        this._oscPiano(notes[i],t+i*(0.025+Math.random()*0.03),2.8);
+      }
+      bar=(bar+1)%chords.length;
+      this.timers.push(setTimeout(play,barMs));
+    };
+    const now=this.ctx.currentTime,bf=barMs/1000;
+    this.timers.push(setTimeout(()=>play(),(Math.ceil(now/bf)*bf-now)*1000));
+  },
+  _oscPiano(freq,start,dur){
+    try{
+      this._resume();
+      const o=this.ctx.createOscillator(),g=this.ctx.createGain();
+      const lp=this.ctx.createBiquadFilter();
+      o.type='triangle';
+      const detune=(Math.random()-0.5)*10;
+      o.frequency.setValueAtTime(freq,start);
+      o.frequency.linearRampToValueAtTime(freq+detune,start+0.02);
+      lp.type='lowpass';lp.frequency.value=1200+Math.random()*800;
+      g.gain.setValueAtTime(0,start);
+      g.gain.linearRampToValueAtTime(0.024,start+0.05);
+      g.gain.setValueAtTime(0.024,start+dur*0.3);
+      g.gain.exponentialRampToValueAtTime(0.001,start+dur);
+      o.connect(lp);lp.connect(g);g.connect(this.master);
+      o.start(start);o.stop(start+dur+0.1);
+    }catch(e){}
   }
 };
 
